@@ -1,0 +1,266 @@
+
+name: RustGameTurbo Universal APK Build
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: "27.1.12297006"
+  ANDROID_API: "35"
+
+jobs:
+  build:
+    name: Build RustGameTurbo Universal APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify and extract project ZIP
+        id: extract
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP_FILE="$GITHUB_WORKSPACE/RustGameTurbo.zip"
+          EXTRACT_DIR="$RUNNER_TEMP/rustgameturbo-project"
+
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "::error::RustGameTurbo.zip was not found in repository root."
+            exit 1
+          fi
+
+          if ! unzip -t "$ZIP_FILE"; then
+            echo "::error::RustGameTurbo.zip is invalid."
+            exit 1
+          fi
+
+          mkdir -p "$EXTRACT_DIR"
+          unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
+
+          PROJECT_ROOT=""
+
+          while IFS= read -r -d '' SETTINGS_FILE; do
+            CANDIDATE="$(dirname "$SETTINGS_FILE")"
+
+            if [ -d "$CANDIDATE/app" ] &&
+               [ -d "$CANDIDATE/rust-engine" ] &&
+               [ -f "$CANDIDATE/gradlew" ] &&
+               [ -f "$CANDIDATE/build.gradle.kts" ]; then
+              PROJECT_ROOT="$CANDIDATE"
+              break
+            fi
+          done < <(find "$EXTRACT_DIR" -name settings.gradle.kts -type f -print0)
+
+          if [ -z "$PROJECT_ROOT" ]; then
+            echo "::error::Could not locate a valid RustGameTurbo Android project inside the ZIP."
+            find "$EXTRACT_DIR" -maxdepth 4 -type f | head -100
+            exit 1
+          fi
+
+          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
+          echo "Project root detected: $PROJECT_ROOT"
+
+          test -f "$PROJECT_ROOT/rust-engine/Cargo.toml"
+          test -f "$PROJECT_ROOT/app/build.gradle.kts"
+          test -f "$PROJECT_ROOT/gradle/wrapper/gradle-wrapper.jar"
+
+          echo "Project structure verified."
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          yes | sdkmanager --licenses >/dev/null || true
+
+          sdkmanager \
+            "platforms;android-${ANDROID_API}" \
+            "build-tools;35.0.0" \
+            "ndk;${NDK_VERSION}"
+
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: armv7-linux-androideabi,aarch64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Rust formatting check
+        working-directory: ${{ env.PROJECT_ROOT }}/rust-engine
+        run: cargo fmt --all -- --check
+
+      - name: Rust unit tests
+        working-directory: ${{ env.PROJECT_ROOT }}/rust-engine
+        run: cargo test --all-targets --verbose
+
+      - name: Rust Clippy
+        working-directory: ${{ env.PROJECT_ROOT }}/rust-engine
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Make Gradle executable
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: chmod +x ./gradlew
+
+      - name: Kotlin unit tests
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: ./gradlew testDebugUnitTest -PskipRustBuild=true --stacktrace
+
+      - name: Build ARM32 and ARM64 Rust debug libraries
+        working-directory: ${{ env.PROJECT_ROOT }}/rust-engine
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          OUTPUT="../app/build/generated/rustJniLibs"
+          mkdir -p "$OUTPUT"
+
+          cargo ndk \
+            -t armeabi-v7a \
+            -t arm64-v8a \
+            -o "$OUTPUT" \
+            build --lib
+
+          test -f "$OUTPUT/armeabi-v7a/librust_game_turbo.so"
+          test -f "$OUTPUT/arm64-v8a/librust_game_turbo.so"
+
+      - name: Build universal Debug APK
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: ./gradlew assembleDebug -PskipRustBuild=true --stacktrace
+
+      - name: Verify Debug APK architectures
+        working-directory: ${{ env.PROJECT_ROOT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK=$(find app/build/outputs/apk/debug -name "*.apk" -type f | head -n 1)
+          test -n "$APK"
+
+          unzip -l "$APK" | grep -q "lib/armeabi-v7a/librust_game_turbo.so"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/librust_game_turbo.so"
+
+          echo "Debug APK verified: $APK"
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustGameTurbo-debug-universal
+          path: ${{ env.PROJECT_ROOT }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Check release signing secrets
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "$KEYSTORE_BASE64" ] &&
+             [ -n "$KEYSTORE_PASSWORD" ] &&
+             [ -n "$KEY_ALIAS" ] &&
+             [ -n "$KEY_PASSWORD" ]; then
+
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+            echo "Release signing configured."
+
+          else
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets unavailable. Release will be unsigned."
+          fi
+
+      - name: Build ARM32 and ARM64 Rust release libraries
+        working-directory: ${{ env.PROJECT_ROOT }}/rust-engine
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          OUTPUT="../app/build/generated/rustJniLibs"
+          rm -rf "$OUTPUT"
+          mkdir -p "$OUTPUT"
+
+          cargo ndk \
+            -t armeabi-v7a \
+            -t arm64-v8a \
+            -o "$OUTPUT" \
+            build --release --lib
+
+          test -f "$OUTPUT/armeabi-v7a/librust_game_turbo.so"
+          test -f "$OUTPUT/arm64-v8a/librust_game_turbo.so"
+
+      - name: Build Release APK
+        working-directory: ${{ env.PROJECT_ROOT }}
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease -PskipRustBuild=true --stacktrace
+
+      - name: Verify Release APK architectures
+        working-directory: ${{ env.PROJECT_ROOT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK=$(find app/build/outputs/apk/release -name "*.apk" -type f | head -n 1)
+          test -n "$APK"
+
+          unzip -l "$APK" | grep -q "lib/armeabi-v7a/librust_game_turbo.so"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/librust_game_turbo.so"
+
+          echo "Release APK verified: $APK"
+
+      - name: Upload signed Release APK
+        if: steps.signing.outputs.has_keystore == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustGameTurbo-release-signed-universal
+          path: ${{ env.PROJECT_ROOT }}/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload unsigned Release APK
+        if: steps.signing.outputs.has_keystore != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustGameTurbo-release-unsigned-universal
+          path: ${{ env.PROJECT_ROOT }}/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Build summary
+        if: always()
+        run: |
+          echo "RustGameTurbo build workflow finished."
+          echo "Project ZIP: RustGameTurbo.zip"
+          echo "Project root: ${PROJECT_ROOT:-Not detected}"

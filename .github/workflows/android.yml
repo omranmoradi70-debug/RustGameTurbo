@@ -1,0 +1,60 @@
+Modify and create the following GitHub Actions workflow file:
+
+FILE PATH:
+.github/workflows/android.yml
+
+PROJECT ZIP FILE:
+RustGameTurbo.zip
+
+IMPORTANT:
+The ZIP file is located directly in the GitHub repository root. I upload this ZIP using my Android phone. I do not upload extracted project folders.
+
+Create a complete GitHub Actions workflow with these requirements:
+
+1. Trigger automatically on every push to the main branch.
+2. Support manual execution using workflow_dispatch.
+3. Checkout the GitHub repository.
+4. Verify that RustGameTurbo.zip exists in the repository root.
+5. Extract RustGameTurbo.zip into a temporary directory.
+6. Automatically detect whether the extracted project files are directly inside the ZIP or inside a RustGameTurbo/ subfolder.
+7. Locate the real Android project root by checking for:
+   - settings.gradle.kts
+   - app/
+   - rust-engine/
+   - gradlew
+8. Set the detected project root as the working directory for all subsequent build commands.
+9. Set up JDK 17.
+10. Set up Android SDK 35.
+11. Install Android NDK 27.1.12297006.
+12. Install Rust stable.
+13. Install Rust targets:
+    - armv7-linux-androideabi
+    - aarch64-linux-android
+14. Install cargo-ndk.
+15. Run Rust formatting checks.
+16. Run Rust tests and Clippy.
+17. Run Kotlin unit tests.
+18. Build the universal Android APK with ARM32 and ARM64 native libraries.
+19. Verify that the generated APK contains both:
+    - lib/armeabi-v7a/
+    - lib/arm64-v8a/
+20. Upload APK files as GitHub Actions artifacts.
+21. If signing secrets are unavailable, build an unsigned Release APK rather than skipping Release compilation.
+22. If signing secrets are available, preserve the existing signing configuration and generate a signed Release APK.
+23. Print the exact project root and build results in the GitHub Actions logs.
+24. Fail clearly if the ZIP is missing, invalid, or the project structure is incorrect.
+
+ZIP extraction must happen before any Gradle or Rust commands.
+
+Do not assume the project is located at android-project/RustGameTurbo.
+
+Do not change the existing application architecture or remove any features.
+
+Do not modify RustGameTurbo.zip or delete it from the repository.
+
+Generate the complete production-ready contents of:
+.github/workflows/android.yml
+
+Ensure all YAML indentation, shell commands, working directories and GitHub Actions expressions are valid.
+
+Do not claim successful compilation until GitHub Actions actually completes the build.

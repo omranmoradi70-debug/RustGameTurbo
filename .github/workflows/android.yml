@@ -1,0 +1,281 @@
+
+name: RustGameTurbo Universal APK Build
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "RustGameTurbo.zip"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustgameturbo-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Universal Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_NDK_VERSION: 27.1.12297006
+
+    steps:
+      # 1. Checkout repository
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Verify ZIP file
+      - name: Check project archive
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "RustGameTurbo.zip" ]; then
+            echo "::error::RustGameTurbo.zip not found in repository root."
+            exit 1
+          fi
+
+          unzip -t RustGameTurbo.zip
+          echo "Project archive is valid."
+
+      # 3. Extract project
+      - name: Extract Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          EXTRACT_DIR="$RUNNER_TEMP/rustgameturbo-project"
+          mkdir -p "$EXTRACT_DIR"
+
+          unzip -q RustGameTurbo.zip -d "$EXTRACT_DIR"
+
+          PROJECT_DIR=""
+
+          while IFS= read -r -d '' FILE; do
+            CANDIDATE="$(dirname "$FILE")"
+
+            if [ -f "$CANDIDATE/gradlew" ] &&
+               [ -d "$CANDIDATE/app" ] &&
+               [ -f "$CANDIDATE/settings.gradle.kts" ]; then
+              PROJECT_DIR="$CANDIDATE"
+              break
+            fi
+          done < <(
+            find "$EXTRACT_DIR" \
+              -type f \
+              -name settings.gradle.kts \
+              -print0
+          )
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "::error::Android project root not found."
+            find "$EXTRACT_DIR" -maxdepth 5 -type f | head -100
+            exit 1
+          fi
+
+          if [ ! -f "$PROJECT_DIR/rust-engine/Cargo.toml" ]; then
+            echo "::error::rust-engine/Cargo.toml not found."
+            exit 1
+          fi
+
+          echo "PROJECT_ROOT=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project root: $PROJECT_DIR"
+
+      # 4. Set up Java 17
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # 5. Prepare Android SDK
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK="$ANDROID_HOME"
+
+          if [ ! -d "$SDK/cmdline-tools" ]; then
+            echo "::error::Android command line tools not found."
+            exit 1
+          fi
+
+          SDKMANAGER="$(
+            find "$SDK/cmdline-tools" \
+              -type f \
+              -name sdkmanager 2>/dev/null |
+            sort -V |
+            tail -n 1
+          )"
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found."
+            exit 1
+          fi
+
+          chmod +x "$SDKMANAGER"
+
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+
+          echo "Android SDK: $SDK"
+          echo "SDK Manager: $SDKMANAGER"
+
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses
+          set -o pipefail
+
+      # 6. Install Android SDK and NDK
+      - name: Install Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sdkmanager --sdk_root="$ANDROID_HOME" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;$ANDROID_NDK_VERSION"
+
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+
+          if [ ! -d "$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" ]; then
+            echo "::error::Android NDK installation failed."
+            exit 1
+          fi
+
+          echo "Android SDK and NDK ready."
+
+      # 7. Install Rust
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-linux-androideabi,aarch64-linux-android
+          components: rustfmt, clippy
+
+      # 8. Install cargo-ndk
+      - name: Install cargo-ndk
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cargo install cargo-ndk --locked
+          cargo ndk --version
+
+      # 9. Check Rust project
+      - name: Check Rust source
+        working-directory: ${{ env.PROJECT_ROOT }}/rust-engine
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cargo fmt --all -- --check
+          cargo check
+
+      # 10. Build Rust libraries
+      - name: Build Rust for ARM32 and ARM64
+        working-directory: ${{ env.PROJECT_ROOT }}/rust-engine
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          OUTPUT="$PROJECT_ROOT/app/build/generated/rustJniLibs"
+          mkdir -p "$OUTPUT"
+
+          cargo ndk \
+            -t armeabi-v7a \
+            -t arm64-v8a \
+            -o "$OUTPUT" \
+            build --release
+
+          echo "Rust build completed."
+          find "$OUTPUT" -type f -name "*.so" -print
+
+      # 11. Verify Rust libraries
+      - name: Verify native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          LIB_DIR="$PROJECT_ROOT/app/build/generated/rustJniLibs"
+
+          for ABI in armeabi-v7a arm64-v8a; do
+            if ! find "$LIB_DIR/$ABI" \
+              -maxdepth 1 \
+              -type f \
+              -name "*.so" | grep -q .; then
+              echo "::error::No Rust library found for $ABI."
+              exit 1
+            fi
+          done
+
+          echo "ARM32 and ARM64 libraries verified."
+
+      # 12. Prepare Gradle
+      - name: Prepare Gradle
+        working-directory: ${{ env.PROJECT_ROOT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          chmod +x gradlew
+          ./gradlew --version
+
+      # 13. Build Android APK
+      - name: Build Universal Debug APK
+        working-directory: ${{ env.PROJECT_ROOT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ./gradlew \
+            assembleDebug \
+            -PskipRustBuild=true \
+            --no-daemon \
+            --stacktrace
+
+      # 14. Find and verify APK
+      - name: Verify APK output
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK_DIR="$PROJECT_ROOT/app/build/outputs/apk"
+
+          APK="$(
+            find "$APK_DIR" \
+              -type f \
+              -name "*.apk" |
+            head -n 1
+          )"
+
+          if [ -z "$APK" ]; then
+            echo "::error::APK was not generated."
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/release"
+
+          cp "$APK" \
+            "$GITHUB_WORKSPACE/release/RustGameTurbo-Universal-Debug.apk"
+
+          ls -lh "$GITHUB_WORKSPACE/release/"
+
+      # 15. Upload APK artifact
+      - name: Upload Universal APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustGameTurbo-Universal-APK
+          path: release/RustGameTurbo-Universal-Debug.apk
+          if-no-files-found: error
+          retention-days: 30
